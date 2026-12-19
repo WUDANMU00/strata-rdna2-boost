@@ -1,0 +1,55 @@
+{
+  "revision": "ae1efb1629aeaaace905b3eb56e86ce36c975434",
+  "archive_sha256": "6dd8a6f9a75a03430b6cf98b2935f7ace45563541ccfa303054cd0f187cebe99",
+  "patches": [
+    "patches/00-windows-hip.patch",
+    "patches/01-expert-int8.patch",
+    "patches/02-prefill.patch",
+    "patches/03-route-refill.patch",
+    "patches/05-cpu-misses.patch",
+    "patches/08-verify.patch",
+    "patches/09-expert-upload.patch",
+    "patches/10-draft-guard.patch"
+  ],
+  "before": {
+    "engine/include/strata/kernels/kv_q4.hpp": "f6e35e2764934c0c4949f2651513dc9a90c5b4cf764c92916de4b0ea9a80a22d",
+    "engine/src/core/expert_source.cpp": "81267755fa870599d397e7f0af1c30ca10c6f7f7177c7477a4cff46f40e205d6",
+    "engine/src/core/mtp.cpp": "ccdedfe7ab7af7430999b96ccc5c068cffd0a7e9e428dbc985a97068c4a18287",
+    "engine/src/core/verify.cpp": "2f8d9ddabaa0a672f45456efcd9b0df0789ca6419b8277f9eecbbf8a8dcdb31d",
+    "engine/src/kernels/cuda/fused_gr.cu": "30ec3f2d86a9a86c91e7cee6be09392d821377263b9aebb215e7c8bdf9d74278",
+    "engine/src/kernels/cuda/i8_expert.cuh": "c0b19aee828f713d2f88af927686cc4ac969964b278255e1a935f5490b087728",
+    "engine/src/kernels/cuda/iq_kernels.cu": "7bfa0103d069422fb71f372ad52753e43349bd052e0f5b15536e9d1b73e85df6",
+    "engine/src/kernels/cuda/kv_q4.cu": "e055aebc0316c219d0a005b84824d8991b23107ba264c80c7090dc1c52574427",
+    "engine/src/kernels/cuda/native_mmvq.cu": "5f9c9b8207b8a25f80ed7851ec8b0f411a4676e067a35ede09dd49aa9d6e86ef",
+    "engine/src/prefill/dense_i8_parity.cu": "dbb04301439dcbe23df0d9121e00ccda16cdb408016cf9df3b1912d7c4f7d3ce",
+    "engine/src/prefill/kernels.cu": "859c41c8ee5d1e9eebe97ff7ef7756acdd2bd30c72f7ed39d160037060c68572",
+    "engine/src/prefill/prefill.cpp": "ed8f0181cee7d12711f679bb7797c2f9d0abbedae5e131fd7a6777c93b349ad2",
+    "engine/src/program/generate.cpp": "8b09d1291c16e507e53f9e14dec8d1d9c839e067b76de4e0af42ffa30529b31f",
+    "engine/tests/cuda/prefill_expert_paths_bench.cpp": "790d42261bac381632cbd696daa28c4d318c2450b76ffe5a3cd507a2dc7f004e"
+  },
+  "after": {
+    "engine/include/p10_guard.hpp": "f2a777e20acf035ef17f6583a1f9f4eaa670d1f9c524a292db2c22dd93b64490",
+    "engine/include/strata/core/route_refill.hpp": "a848e1ed149b9374d2b23e89f9a75767f17e423443b5434ed2ea175cd35b4c8f",
+    "engine/include/strata/kernels/kv_q4.hpp": "53e4110070ca307ed57e62afad9a48636e137fe6d138008e8c83ffe05b49c2a5",
+    "engine/src/core/expert_source.cpp": "d03298d554364b6c84b72de9e78dfe0fe37c72dfbbc8e64997dc970a7175903d",
+    "engine/src/core/mtp.cpp": "508373119dc6accb593322662b2e46679c9c0b28ef7a69f9f7c1a54026c66358",
+    "engine/src/core/p10_draft.inc": "b64b2fe4077fb5a295d88fc158976b6305a5e91d070a668b5657595bf22d993b",
+    "engine/src/core/verify.cpp": "0883b015191d9feeba82315472c7abd0877e12a057c8604348a7bbee6b8c6fec",
+    "engine/src/kernels/cuda/fused_gr.cu": "4185c7415f3b72ce046ae3f43781429e3b16be641bd1a13df7ae1a5090c7e2a1",
+    "engine/src/kernels/cuda/i8_expert.cuh": "404ad9df5b62ae9ad174ed931768b86b92f939ab37ce77b85c47ecb0c37e908d",
+    "engine/src/kernels/cuda/iq_kernels.cu": "c68aca78c7118c3247186cacbd7c0022c58be704b23b89cfcde3b0e72c920e23",
+    "engine/src/kernels/cuda/kv_q4.cu": "ffd31fa686a449e7bcfe85749c57903fb5aa9f296b86e756df4c71471ad1fdf0",
+    "engine/src/kernels/cuda/native_mmvq.cu": "68a044b3c19e89da3661841037eaeac673899b358e193d3c8a786a01d6229a25",
+    "engine/src/prefill/dense_i8_parity.cu": "fb524cd53d7da11a9f03d0c4d45c1b4fd5fc7364befc31bb8b5ee86355d4d866",
+    "engine/src/prefill/kernels.cu": "b65298716c2a57ebe77f7a09be4320318a7c42953c68a9749984d9030b996890",
+    "engine/src/prefill/prefill.cpp": "ee91007b299ce05447da4650f5af91958d5039c795d1bcd7f87834fa3d22a3bc",
+    "engine/src/program/generate.cpp": "cd0ce862e90a70db83b1cc19d770026998724a603f3fd580e6ca337b0c2c3d8d",
+    "engine/tests/cuda/prefill_expert_paths_bench.cpp": "54859509559a17e2ea5494707919a2e7fb2e6b06bb3b99ea484487b8bfe334c3"
+  },
+  "upstream_tree": "cf8be2d5fe61f8f115fa3d01391a6fe173bc7114f44c989465986f9df6790c36",
+  "result_tree": "fb6f8e9e1b2e89d54ed500ca6cd24c3ca10f19c838327e2d7c35f3ee01d03058",
+  "helpers": {
+    "terminal/tools/hip/tune_hipblaslt.cpp": "7dc895e2d3027aad30ab4984b06d53eea31cb2387ab29b53078b5becfbfb5522",
+    "terminal/tools/hip/tune_rocblas.cpp": "9c7fa95f591fc895502b2da9c444a0d0b17f973bcd06ca5e76763da50ac37d6a"
+  }
+}

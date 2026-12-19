@@ -1,0 +1,148 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -42,6 +42,7 @@
+ #include "strata/core/watchdog_limits.hpp"
+ #include "strata/core/adapt_coverage_rules.hpp"
+ #include "strata/core/adapt_rank.hpp"
++#include "strata/core/route_refill.hpp"
+ #include "strata/core/low_vram_rules.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/batch_telemetry.hpp"
+@@ -611,6 +612,32 @@
+     return false;
+ #endif
+ }
++// Optional diagnostic after sync_queued, before publishing the new residency table.
++// Compare actual expert bytes, excluding any slot padding.
++bool check_route_refill(const std::vector<std::pair<int32_t, int32_t>>& loan,
++                        const std::vector<int32_t>& live, int64_t ne,
++                        strata::core::ExpertCache& cache, const strata::core::ArenaExpertSource& arena,
++                        std::string& err) {
++    const char* v = std::getenv("STRATA_REFILL_CHECK");
++    if (!v || v[0] != '1') return true;
++    std::vector<uint8_t> back;
++    uint64_t bytes = 0;
++    for (const auto& [i, slot] : loan) {
++        const size_t n = (size_t)strata::kernels::cpu::expert_layout().blob_bytes(i / ne);
++        const uint8_t* expected = arena.blob_at(i / ne, i % ne);
++        back.resize(n);
++        if (!expected || !n || live[(size_t)i] != slot ||
++            cudaMemcpy(back.data(), cache.device_slot(slot), n, cudaMemcpyDeviceToHost) != cudaSuccess ||
++            std::memcmp(back.data(), expected, n) != 0) {
++            err = "route refill verification failed at slot " + std::to_string(slot) + ", id " + std::to_string(i);
++            return false;
++        }
++        bytes += n;
++    }
++    std::fprintf(stderr, "strata route check: %zu lent slots, %llu bytes matched\n", loan.size(), (unsigned long long)bytes);
++    return true;
++}
++
+ // #884 (HIP, opt-in STRATA_HIP_ADAPT_KERNEL_COPY=1): an adaptive swap's host-to-device copy as a kernel on the refill stream
+ // instead of a copy-engine (SDMA) memcpy.  2x RX 6900 XT hung after a long prompt only with the MMQ prompt path, adaptive swaps
+ // AND SDMA together (any one off avoids it; the barrier packet that never passes is a ROCm-side problem, #884).  This keeps
+@@ -16741,8 +16768,16 @@
+             };
+         }
+         // STRATA_ADAPT_SEED: the request's prompt routing, counted while the batched prompt paths read it
++        strata::core::RouteRefill route_refill;
++        route_refill.init(srcp == &arena_src && adapt_one_gpu_off == nullptr && pf_parts.size() == 1 &&
++                          !o.adapt_async && !o.pipeline_windows && !o.batch && !o.kv_grow && !nib::any_on(),
++                          g.n_layers, g.n_expert);
+         strata::core::PromptRouteHist seed_hist;
+-        const auto seed_routes = [&](int64_t l, const int32_t* ids, int64_t n) { seed_hist.add(l, ids, n, g.n_expert_used); };
++        const auto seed_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
++            if (adapt_seed_on) seed_hist.add(l, ids, n, g.n_expert_used);
++            if (route_refill.active) route_refill.routes.add(l, ids, n, g.n_expert_used);
++        };
++        if (route_refill.active) sp.on_prompt_routes = seed_routes;
+         if (adapt_seed_on) {
+             seed_hist.reset(g.n_layers, g.n_expert);
+             sp.on_prompt_routes = seed_routes;
+@@ -16757,7 +16792,7 @@
+             adapt_seed_on = blocking && adapt_seed_asked;
+             adapt_sat = {};
+             sp.on_prompt_routes = nullptr;
+-            if (adapt_seed_on) sp.on_prompt_routes = seed_routes;
++            if (adapt_seed_on || route_refill.active) sp.on_prompt_routes = seed_routes;
+             std::fprintf(stderr, "strata serve: STRATA_ADAPT_ACROSS / _SATBOOST / _SEED: %s\n",
+                          blocking ? "on again with the blocking tier" : "off while the asynchronous tier runs");
+         };
+@@ -20015,6 +20050,7 @@
+             const Clock::time_point r0 = Clock::now();
+             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
+             tr("r0");
++            route_refill.reset();
+             if (adapt_seed_on) seed_hist.reset(g.n_layers, g.n_expert);
+             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
+             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
+@@ -21466,8 +21502,12 @@
+             // STRATA_REFILL_PARTS=1 (gfx1151's table): a lent slot of a GGUF read in place is refilled from the pieces in the mapping.
+             // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
+             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
++            bool cancelled = false;
+             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
+                 tr("refill start", (long long) p.lent.size());
++                // In arena mode every expert retains its RAM copy, including those previously cached.
++                if (route_refill.active && !o.adapt_async && !cancelled && !stop_req.load())
++                    route_refill.apply(p.lent, host_res);
+                 const strata::core::OnDevice on(p.dev);
+                 if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
+                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+@@ -21491,6 +21531,8 @@
+             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
+                 const strata::core::OnDevice on(p.dev);
+                 if (!p.cache->sync_queued(e)) return false;
++                if (route_refill.active && !check_route_refill(p.lent, host_res, g.n_expert, *p.cache, arena_src, e))
++                    return false;
+ #if defined(_WIN32)
+                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
+                 for (const auto& [i, slot] : p.lent)
+@@ -22432,7 +22474,6 @@
+             static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+-            bool cancelled = false;
+             tr("prompt start", n - 1);
+             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
+             // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
+@@ -25062,6 +25103,7 @@
+     // then starts at the last prompt position, whose prediction is the first generated token.
+     int64_t pos_start = 0;
+     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
++    strata::core::RouteRefill cli_refill;
+     strata::prefill::Prefill prefill;
+     if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
+         strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
+@@ -25253,6 +25295,12 @@
+ #ifdef STRATA_WITH_LOOP
+         loop_hook_prefill(prefill, loop_request_defaults(), false);   // the prompt's first token: before any <think>
+ #endif
++        cli_refill.init(!lent.empty() && srcp == &arena_src && !multi_gpu && stages.empty() &&
++                        !peer.valid() && !remote_opt && !drive.d.remote_count && !o.kv_grow && !nib::any_on(),
++                        g.n_layers, g.n_expert);
++        if (cli_refill.active) prefill.on_prompt_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
++            cli_refill.routes.add(l, ids, n, g.n_expert_used);
++        };
+         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
+             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+             return 1;
+@@ -25275,6 +25323,7 @@
+         }
+         if (!lent.empty()) {
+             const Clock::time_point tr = Clock::now();
++            cli_refill.apply(lent, host_res);
+             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+@@ -25288,6 +25337,10 @@
+             }
+             if (!xcache.sync_queued(err)) {
+                 std::fprintf(stderr, "strata generate: refilling the lent slots failed: %s\n", err.c_str());
++                return 1;
++            }
++            if (cli_refill.active && !check_route_refill(lent, host_res, g.n_expert, xcache, arena_src, err)) {
++                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                 return 1;
+             }
+ #if defined(_WIN32)

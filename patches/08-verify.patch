@@ -1,0 +1,93 @@
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -357,6 +357,19 @@
+ #endif
+     }();
+     return on;
++}
++// Mask bits are indexed by the actual verify width (including the input token).
++// P8 never enables GDN q8 fusion for T=1: keep self_commit and commit() in agreement.
++static bool p8_width(int mask, int n) { return n>0 && n<=6 && (mask & (1<<n)); }
++static bool p8_gdn(int n) {
++    static const char *v=std::getenv("STRATA_P8_GDN_MASK");
++    static const int mask=v?std::atoi(v):0;
++    return n>1 && p8_width(mask,n);
++}
++static bool p8_wait(int n) {
++    static const char *v=std::getenv("STRATA_P8_WAIT_MASK");
++    static const int mask=v?std::atoi(v):0;
++    return p8_width(mask,n);
+ }
+ inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+ #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
+@@ -2538,11 +2551,11 @@
+                     }
+                 } else
+                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
++                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, (g_qfuse() || p8_gdn(n)) ? (void*) xq_ : nullptr);
+                 stamp(l, 6, grp);
+                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
+                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
+-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
++                if (!(g_qfuse() || p8_gdn(n)) || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                 else il_ready = false;
+                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+ #ifdef STRATA_WITH_LOOP
+@@ -3506,7 +3519,7 @@
+                 note_prio_tail(sh_cs_, -1);
+                 cudaEventRecord(ev_join_, sh_cs_);
+             }
+-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
++            const bool fuse_rows = (fuse_rows_on() || p8_wait(n)) && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+             stamp(l, 23, grp);
+             if (fuse_rows)
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -1581,8 +1581,12 @@
+ // STRATA_GR_DOWN_TG=n forces n where it divides the launch (0 = off).
+ int down_tg(int ct) {
+ #if defined(__HIPCC__)
+-    (void) ct;
+-    return 0;
++    // gfx1030-only build. A token group shares a down weight tile. Each
++    // wave retains the original dot-product order, including inject rows.
++    static const int mask=[] { const char *v=std::getenv("STRATA_P8_HC_MASK"); return v ? std::atoi(v) : 0; }();
++    if(ct<2 || ct>6 || !(mask & (1<<ct))) return 0;
++    static const int tg=[] { const char *v=std::getenv("STRATA_P8_HC_TG"); return v ? std::atoi(v) : 1; }();
++    return tg>=1 && tg<=3 && tg<ct && ct%tg==0 ? tg : 0;
+ #else
+     static const int env = [] { const char* v = std::getenv("STRATA_GR_DOWN_TG"); return v ? std::atoi(v) : -1; }();
+     if (ct < 2) return 0;
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -4286,8 +4286,17 @@
+ }
+ }  // namespace
+ 
++// SC117 full head. Keep the smaller MTP vocabulary and dense layers on their usual path.
++// GFX1030 HIP event measurements include the interleave. Keep T1-3 on the original kernel.
++static bool p8_head_il(int type, int t, int rows) {
++    static const bool use = []{ const char *v=std::getenv("STRATA_P8_HEAD"); return v && *v=='1'; }();
++    return use && type==14 && rows==248320 && t>=4 && t<=6 && il_cc()==1030 &&
++           g_tune_rows==0 && g_il_pf<0 && !rdna_q6k_enabled() && !rdna2_head_enabled();
++}
+ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
+-    if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
++    if (ncols < 1 || ncols > 8 || !g_multi_exact) return false;
++    if (p8_head_il(ggml_type,ncols,n_out)) return true;
++    if (!il_arch_ok()) return false;
+ #if defined(__HIPCC__)
+     if (g_tune_rows == 0 && g_il_pf < 0 && n_out >= 32768 && (rdna_q6k_enabled() || rdna2_head_enabled())) return false;
+ #endif
+@@ -4307,7 +4316,8 @@
+         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+         return;
+     }
+-    const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
++    const int r = p8_head_il(ggml_type,ncols,n_out) ? 2 :
++                  g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+     strata::dispatch::kernel(strata::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
+     validate_shape(n_in, ncols, QK);
+     validate_pointer(weights);

@@ -1,0 +1,12 @@
+{
+  "control": "./control",
+  "rocm": "./rocm",
+  "engine": "../out/gfx1030/strata.exe",
+  "pack": "./assets/pack",
+  "trunk": "./assets/trunk40.gguf",
+  "ple": "./assets/ple.gguf",
+  "expert_profile": "./assets/expert-profile-40x256.bin",
+  "mtp": "./assets/mtp-slim",
+  "vision_exe": "./assets/strata-vision.exe",
+  "mmproj": "./assets/mmproj-BF16.gguf"
+}

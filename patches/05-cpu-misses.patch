@@ -1,0 +1,61 @@
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -5548,7 +5548,19 @@
+     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
+     const int64_t n = n_tok * k;
+     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+-    if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
++    // In the single-GPU device-hits verify graph the GPU owns the plan. The
++    // dec_batch copy_rows_from_mapped[_after] kernel writes +0 for each VRAM
++    // hit without reading its mapped row. The fallback below already classifies
++    // rows directly, and the CPU job loop coalesces repeated experts via job_of.
++    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
++    static const int fast_mode = [] {
++        const char* v = std::getenv("STRATA_CPU_MISS_ONLY");
++        return v && !std::getenv("STRATA_ROUTE_DUMP") ? std::atoi(v) : 0;
++    }();
++    const bool direct_hits = fast_mode > 0 && dec_batch && d.plan && d.plan->device_hits_only &&
++        n <= kMaxWindowEntries && n <= d.plan->cap && d.host_res && !d.peer && !d.remote_count &&
++        !d.fs && !d.pcie_num && !d.pcie_model.on && !tail_skip_rank() && !d.cold_mode;
++    if (!(direct_hits && fast_mode >= 2) && d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+         int nd = 0, nmiss = 0;
+         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
+@@ -5774,9 +5786,7 @@
+                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
+         }
+     }
+-    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+-    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
+-    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
++    // Keep the original host clearing policy for other plans and for peer signalling.
+     static const bool device_plan = [] {
+         const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+@@ -5910,7 +5920,8 @@
+                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
+                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
+                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
+-                if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
++                if (!((direct_hits && kind[i] == 0) ||
++                      (kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
+                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                     std::memset(row, 0, (size_t) H * sizeof(float));
+                 continue;
+@@ -6039,6 +6050,16 @@
+     d.ms_actq += ms(c1, c2);
+     d.ms_jobs += ms(c2, c3);
+     d.ms_run += ms(c3, c4);
++    // Optional per-layer CPU timestamps for offline tail analysis. Buffered
++    // output only after taking the final timestamp. Not used in throughput runs.
++    static std::FILE* const miss_log = [] {
++        const char* f = std::getenv("STRATA_CPU_MISS_LOG");
++        return f && *f ? std::fopen(f, "wb") : nullptr;
++    }();
++    if (miss_log)
++        std::fprintf(miss_log, "%lld,%lld,%d,%d,%.3f,%.3f,%.3f,%.3f\n",
++                     (long long)d.layers, (long long)n_tok, njobs, direct_hits ? fast_mode : 0,
++                     ms(c0,c1)*1000, ms(c1,c2)*1000, ms(c2,c3)*1000, ms(c3,c4)*1000);
+     for (int64_t i = 0; i < n_tok * k; ++i) {
+         const int64_t e = ids[i];
+         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
