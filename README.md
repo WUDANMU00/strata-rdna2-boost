@@ -4,13 +4,21 @@
 
 **v0.1.0-beta** · Windows x64 · AMD HIP · Radeon RX 6900 XT (`gfx1030`)
 
-Run the Qwen4-35B-A3B `q4_lite` engine with a single 16 GiB RDNA2 card. This independent patch set extends Strata's expert INT8 path, reuses prompt routing information, selects kernels by verification width and coordinates expert uploads with multi-token prediction (MTP). It also adds checks for stalled or invalid draft steps. The main GGUF weights stay unchanged.
+## 2,550 tok/s prefill · 198.7 tok/s decode
 
-| Historical decode | P9 | P10 Fence · default | P10 Join · experimental |
-|---|---:|---:|---:|
-| Tokens per second | 123.89 | 120.35 | 123.80 |
+**Qwen4-35B-A3B on one Radeon RX 6900 XT · 16 GiB VRAM · 212K context configured**
 
-Each column covers two rounds of six cases. Fence orders draft work after outstanding uploads. Join permits DMA overlap. Generation paths diverged, and earlier binaries produced these figures. See [the data and limits](docs/benchmarks.md) before comparing systems.
+Both rates came from the **same P10 Fence request**. The engine read 59,801 fresh tokens in 23.45 seconds and generated 1,879 tokens in 9.46 seconds. MTP accepted 96.8% of draft tokens on this run.
+
+| P10 Fence · zero prefix reuse | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| 59,801 in → 1,879 out · high draft acceptance | **2,550.0** | **198.7** |
+| 68,047 in → 3,782 out · 83.1% acceptance | **2,507.1** | **163.8** |
+| 315 long requests · aggregate | 2,458.9 | 131.0 |
+
+**39 of 315** long requests cleared both 2,500 prefill and 160 decode tok/s. Short prompts and less predictable outputs change the picture. The separate six-task suite averaged 1,477 prefill and 120.35 decode tok/s on Fence. [See selection criteria, timings and the P9/Join comparison](docs/benchmarks.md).
+
+**What fits in 16 GiB?** The GPU caches 4,480 experts while the CPU handles misses. HIP kernels adapt to verification width, and a slim MTP pack shares the main output head. The SC117 IQ4_XS weights stay unchanged. These historical results used a Ryzen 7 9800X3D and 32 GiB of system RAM. The release rebuild still awaits a GPU benchmark.
 
 > **Known failure** · Two later MTP events remained pending past the deadline on the reference machine. A fatal error can terminate the engine and interrupt a request. Guard checks cannot recover a stalled driver. Keep a working deployment separate.
 

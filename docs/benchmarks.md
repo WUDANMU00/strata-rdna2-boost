@@ -2,7 +2,23 @@
 
 [English guide](../README.md) · [中文指南](../README.zh-CN.md) · [36 sanitized rows](../benchmarks/windows-gfx1030.csv)
 
-## What was measured · 测试口径
+## Long requests · 长请求实测
+
+Historical P10 Fence service snapshot. We selected completed requests with at least 32,768 input tokens, zero reused prefix tokens and at least 1,024 generated tokens. Each example pairs both phases of one request. The headline sample had the fastest prefill in this subset. Its unusually high draft acceptance also helped decode. No prompt or response content is published.
+
+以下为历史服务日志中满足筛选条件的 315 条已完成请求。每条输入至少 32,768 token，前缀复用为零，输出至少 1,024 token。首行是其中预填充最快的一条，草稿接受率也很高。两阶段分别计时，不含排队和网络时间。
+
+| Sample · 样本 | Input tokens / ms | Output tokens / ms | Drafts accepted | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| A | 59,801 / 23,451 | 1,879 / 9,455 | 1,537 / 1,588 | 2,550.0 | 198.7 |
+| B | 68,047 / 27,142 | 3,782 / 23,086 | 2,835 / 3,410 | 2,507.1 | 163.8 |
+| All 315 · 合计 | 31,206,444 / 12,691,401 | 1,522,256 / 11,615,903 | — | 2,458.9 | 131.0 |
+
+Individual rates come from engine logs. Millisecond counts are rounded. Aggregate rates use total tokens divided by total seconds per phase. In 39 of 315 requests both logged rates reached at least 2,500 and 160 tok/s respectively. This is a selected workload, with no estimate of failure frequency or full-context performance.
+
+单条速度沿用引擎报告值，毫秒数已取整。汇总按各阶段总 token 数除以总秒数计算。39 条请求同时达到预填充 2,500 和解码 160 tok/s。该样本无法估计失败率或满上下文速度。下方 CSV 仅覆盖独立的六任务对照测试。
+
+## Six-task comparison · 六任务对照
 
 Reference system — RX 6900 XT 16 GiB (`gfx1030`), Ryzen 7 9800X3D, 32 GiB RAM, Windows x64, driver `32.0.21045.29003`. The reported runs used earlier locally built executables. P10 Fence and Join used the same executable with different upload ordering. The clean beta build has been checked for source equivalence, compilation, CLI startup and Control planning. A new GPU throughput run is pending.
 
