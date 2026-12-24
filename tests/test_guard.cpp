@@ -1,5 +1,6 @@
 // Exercise the shipping draft branch with deterministic HIP completion and fault injection.
 #include "p10_guard.hpp"
+#include "strata/spec/window_rule.hpp"
 #include <cassert>
 #include <functional>
 #include <cstring>
@@ -14,7 +15,9 @@ struct Prof{bool on=false;int n[1];void collect(int){} void report(){}}g_mp;
 enum Fault{OK,DEPENDENCY,CREATE,LAUNCH,RECORD,SUBMIT,QUERY,PENDING,BAD_TOKEN,NAN_PROB,MISSING,OUT_OF_RANGE};
 struct Draft {
     int T=3,a=2,p=4096,tokens[4]{1,2,3,4},max_steps=4,cs_=0,ev_step_[4]{};
-    int round_exec_c_[5]{},round_exec_[5]{},step_exec_c_[5]{},step_exec_[5]{};
+    int tier=1;
+    float eff_tau=0;
+    int round_exec_c_[2][5]{},round_exec_[2][5]{},step_exec_c_[2][5]{},step_exec_[2][5]{};
     int h_out_[4]{40,41,42,43},drafts[4]{-1,-1,-1,-1},n_vocab_=100,n=0;
     float h_prob_[4]{.9f,.8f,.7f,.5f},out[4]{},*probs=out,min_p=.5f;
     bool cp=false;
@@ -25,8 +28,8 @@ struct Draft {
     explicit Draft(Fault type=OK):f(type){}
     int cudaEventCreateWithFlags(int *o,int){*o=1;return f==CREATE?719:0;}
     int cudaGraphLaunch(int,int){assert(p10::mode()==1);++launches;return f==LAUNCH?719:0;}
-    bool capture_round(int,bool,std::string&){assert(p10::direct_run);++launches;return true;}
-    bool capture_step(int j,bool,std::string&){assert(launches==j);return capture_round(0,false,err);}
+    bool capture_round(int,bool,int t,std::string&){assert(p10::direct_run && t==tier);++launches;return true;}
+    bool capture_step(int j,bool,int t,std::string&){assert(launches==j);return capture_round(0,false,t,err);}
     int cudaPeekAtLastError(){return f==LAUNCH?719:0;}
     int waits=0;
     int cudaStreamWaitEvent(int,void *ev,int){assert(launches==0 && ev);++waits;return f==DEPENDENCY?719:0;}

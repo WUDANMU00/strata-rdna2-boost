@@ -1,0 +1,739 @@
+diff --git a/engine/include/p10_guard.hpp b/engine/include/p10_guard.hpp
+new file mode 100644
+index 0000000..9814362
+--- /dev/null
++++ b/engine/include/p10_guard.hpp
+@@ -0,0 +1,111 @@
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++#include <string>
++
++namespace p10 {
++using Clock = std::chrono::steady_clock;
++inline int opt(const char *key,int fallback,int low,int high) {
++    const char *s=std::getenv(key);
++    if (!s||!*s) return fallback;
++    char *end=nullptr;
++    const long n=std::strtol(s,&end,10);
++    return end!=s && *end==0 && n>=low && n<=high ? int(n):fallback;
++}
++inline int mode(){static const int n=opt("STRATA_P10_MTP",0,0,2);return n;}
++inline int isolate(){static const int n=opt("STRATA_P10_ISOLATE",0,0,3);return n;}
++inline int timeout(){static const int n=opt("STRATA_P10_TIMEOUT_MS",5000,1000,30000);return n;}
++inline int64_t ms_now(){return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();}
++
++// Single serial --serve path. The existing watchdog also checks this deadline
++// in case a HIP call itself blocks instead of returning hipErrorNotReady.
++enum class Phase : int {idle,prepare,adapt_post,adapt_done,launch,record,query};
++inline const char *phase_name(Phase p){
++    switch(p){
++        case Phase::prepare:return "prepare";
++        case Phase::adapt_post:return "adapt-join";
++        case Phase::adapt_done:return "adapt-fence";
++        case Phase::launch:return "launch";
++        case Phase::record:return "event-record";
++        case Phase::query:return "event-query";
++        default:return "idle";
++    }
++}
++struct Marker {
++    std::atomic<int64_t> expires{0},pos{0};
++    std::atomic<int> width{0},step{0};
++    std::atomic<Phase> phase{Phase::idle};
++    // Only a single decoding thread writes a marker. Never arm it for prefill.
++    void arm(int64_t p,int T,int j,Phase stage) {
++        pos.store(p,std::memory_order_relaxed); width.store(T,std::memory_order_relaxed);
++        step.store(j,std::memory_order_relaxed); phase.store(stage,std::memory_order_relaxed);
++        expires.store(ms_now()+timeout()+1500,std::memory_order_release);
++    }
++    void off(){expires.store(0,std::memory_order_release);}
++    bool expired(char *msg,size_t size,int64_t now=ms_now()) const {
++        auto d=expires.load(std::memory_order_acquire);
++        if(!d||now<d)return false;
++        std::snprintf(msg,size,"P10 deadline phase=%s pos=%lld T=%d j=%d mode=%d timeout_ms=%d",
++            phase_name(phase.load()),(long long)pos.load(),width.load(),step.load(),mode(),timeout());
++        return expires.load(std::memory_order_acquire)==d;
++    }
++};
++inline Marker watch;
++// An upload is recorded by the dedicated worker. Only the serial decode
++// thread publishes this pointer, and only for the current window.
++inline thread_local void *upload_event=nullptr;
++struct Link {
++    explicit Link(void* event){upload_event=event;}
++    ~Link(){upload_event=nullptr;}
++    Link(const Link&)=delete;
++};
++struct Scope {
++    Scope(int64_t p,int T,int j,Phase phase){watch.arm(p,T,j,phase);}
++    ~Scope(){watch.off();}
++    Scope(const Scope&)=delete;
++};
++struct Result{
++    int code;
++    uint32_t polls;
++    int64_t us;
++    bool timed_out;
++    bool ok()const{return code==0&&!timed_out;}
++};
++// No device reset, retries or host-output interpretation after a timeout.
++// Query the recorded completion event at a bounded rate. Check time even
++// if the event API itself is slow. The watchdog covers a blocked query.
++template<class Query, class Relax>
++inline Result poll(Query query,Relax relax,int pending,Clock::time_point start,int limit_ms){
++    auto deadline=start+std::chrono::milliseconds(limit_ms);
++    uint32_t n=0;
++    for(;;){
++        int rc=int(query());++n;
++        const auto now=Clock::now();
++        if(rc!=pending || now>=deadline)
++            return {rc,n,std::chrono::duration_cast<std::chrono::microseconds>(now-start).count(),rc==pending};
++        for(int i=0;i<32;++i)relax();
++        if((n&255)==0)std::this_thread::yield();
++    }
++}
++inline bool valid(int token,float prob,int64_t vocab,bool need_prob) {
++    return token>=0 && token<vocab && (!need_prob || (std::isfinite(prob) && prob>=0.0f && prob<=1.0001f));
++}
++inline std::string detail(const char* op, int64_t pos,int T,int a,int j,bool cp,Result r,const char *why) {
++    char msg[512];
++    std::snprintf(msg,sizeof(msg),"P10 MTP %s pos=%lld T=%d a=%d j=%d coupled=%d mode=%d isolate=%d hip=%d polls=%u us=%lld %s",
++       op,(long long)pos,T,a,j,int(cp),mode(),isolate(),r.code,r.polls,(long long)r.us,why);
++    return msg;
++}
++} // namespace p10
++namespace p10 {
++inline thread_local bool direct_run=false;
++struct DirectRun {
++    DirectRun(){direct_run=true;}
++    ~DirectRun(){direct_run=false;}
++};
++}
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 84a2abe..8ea8fd0 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -5942,7 +5942,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+         d.fail_layer = d.layers;
+         return;
+     }
+-    if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
++    // In the single-GPU device-hits verify graph the GPU owns the plan. The
++    // dec_batch copy_rows_from_mapped[_after] kernel writes +0 for each VRAM
++    // hit without reading its mapped row. The fallback below already classifies
++    // rows directly, and the CPU job loop coalesces repeated experts via job_of.
++    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
++    static const int fast_mode = [] {
++        const char* v = std::getenv("STRATA_CPU_MISS_ONLY");
++        return v && !std::getenv("STRATA_ROUTE_DUMP") ? std::atoi(v) : 0;
++    }();
++    const bool direct_hits = !reference && fast_mode > 0 && dec_batch && d.plan && d.plan->device_hits_only && !d.plan->host_zeroes_hits &&
++        n <= kMaxWindowEntries && n <= d.plan->cap && d.host_res && !d.peer && !d.remote_count &&
++        !d.fs && !d.pcie_num && !d.pcie_model.on && !tail_skip_rank() && !d.cold_mode;
++    if (!(direct_hits && fast_mode >= 2) && d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+         int nd = 0, nmiss = 0;
+         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
+@@ -6216,9 +6228,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
+         }
+     }
+-    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+-    // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN /
+-    // STRATA_VERIFY_DEVICE_HITS's copy_or_zero_from_mapped copies every row, so there the host still zeroes them
++    // Keep the original host clearing policy for other plans and for peer signalling.
+     static const bool device_plan = [] {
+         const char* p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+@@ -6356,7 +6366,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
+                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
+                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
+-                if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
++                if (!((direct_hits && kind[i] == 0) ||
++                      (kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
+                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                     std::memset(row, 0, (size_t) H * sizeof(float));
+                 continue;
+@@ -6498,6 +6509,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+     d.ms_actq += ms(c1, c2);
+     d.ms_jobs += ms(c2, c3);
+     d.ms_run += ms(c3, c4);
++    // Optional per-layer CPU timestamps for offline tail analysis. Buffered
++    // output only after taking the final timestamp. Not used in throughput runs.
++    static std::FILE* const miss_log = [] {
++        const char* f = std::getenv("STRATA_CPU_MISS_LOG");
++        return f && *f ? std::fopen(f, "wb") : nullptr;
++    }();
++    if (miss_log)
++        std::fprintf(miss_log, "%lld,%lld,%d,%d,%.3f,%.3f,%.3f,%.3f\n",
++                     (long long)d.layers, (long long)n_tok, njobs, direct_hits ? fast_mode : 0,
++                     ms(c0,c1)*1000, ms(c1,c2)*1000, ms(c2,c3)*1000, ms(c3,c4)*1000);
+     for (int64_t i = 0; i < n_tok * k; ++i) {
+         const int64_t e = ids[i];
+         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 1abf863..cc753c8 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -1,3 +1,4 @@
++#include "p10_guard.hpp"
+ // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
+ #include "strata/artifact/pack_file.hpp"
+ #include "strata/core/mtp.hpp"
+@@ -2513,9 +2514,9 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
+ bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err) {
+     if (T < 1 || T >= kMtpGraphT || tier < 0 || tier > 1) { err = "mtp: round window out of range"; return false; }
+     cudaGraphExec_t& exec = coupled ? round_exec_c_[tier][T] : round_exec_[tier][T];
+-    if (exec) return true;
++    if (!p10::direct_run && exec) return true;
+     g_mp.init();   // (its allocation before the capture)
+-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
++    if (!p10::direct_run && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+     tier_rec_ = tier;
+     have_pre_rec_ = false;
+     pre_next_rec_ = dual_stream_active() && !top2_env();
+@@ -2527,6 +2528,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err)
+     pre_next_rec_ = false;
+     have_pre_rec_ = false;
+     tier_rec_ = 0;
++    if (p10::direct_run) return ok;
+     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+ }
+ 
+@@ -2535,9 +2537,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err)
+ bool MtpDrafter::capture_step(int j, bool coupled, int tier, std::string& err) {
+     if (j < 1 || j >= kMtpGraphT || tier < 0 || tier > 1) { err = "mtp: step out of range"; return false; }
+     cudaGraphExec_t& exec = coupled ? step_exec_c_[tier][j] : step_exec_[tier][j];
+-    if (exec) return true;
++    if (!p10::direct_run && exec) return true;
+     g_mp.init();
+-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
++    if (!p10::direct_run && cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+     tier_rec_ = tier;
+     have_pre_rec_ = dual_stream_active() && !top2_env();
+     pre_next_rec_ = dual_stream_active() && !top2_env();
+@@ -2549,6 +2551,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, int tier, std::string& err) {
+     pre_next_rec_ = false;
+     have_pre_rec_ = false;
+     tier_rec_ = 0;
++    if (p10::direct_run) return ok;
+     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+ }
+ 
+@@ -3191,7 +3194,14 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t*
+     }
+ #endif
+ #endif
+-    if (cond_exec == nullptr) {
++    const bool p10guard = p10::mode()!=0 && !force_on_ && !cond_exec;
++    struct Prep {
++        bool active;
++        void finish(){ if(active){p10::watch.off();active=false;} }
++        ~Prep(){finish();}
++    } prep{p10guard};
++    if(p10guard)p10::watch.arm(p+a,T,0,p10::Phase::prepare);
++    if (cond_exec == nullptr && !(p10guard && p10::mode()==2)) {
+         if (!capture_round(T, cp, tier, err)) return false;
+         for (int j = 1; j < max_steps; ++j)
+             if (!capture_step(j, cp, tier, err)) return false;
+@@ -3234,6 +3244,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t*
+     }
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+     if (!stage_source_R(T, err)) return false;
++    prep.finish();
++    if(p10guard)for(int j=0;j<max_steps;++j){((volatile int32_t*)h_out_)[j]=-1; ((volatile float*)h_prob_)[j]=-1.0f;}
+ 
+     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
+     const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
+@@ -3256,7 +3268,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t*
+     const bool halo_pipe_minp = (strata::core::halo_q4_active() || (strata::core::r9700_q4_draft_active() && !r97_true_early)) &&
+                                 min_p > 0.0f && eff_tau <= 0.0f && !cp &&
+                                 !chain_rule_ && max_steps > 0 && !g_dt.on && !g_mp.on;
+-    if (cond_exec != nullptr && max_steps > 0) {
++    if(p10guard && max_steps>0) {
++#include "p10_draft.inc"
++    } else if (cond_exec != nullptr && max_steps > 0) {
+         if (cudaGraphLaunch(cond_exec, cs_) != cudaSuccess) {
+             err = std::string("mtp draft (cond): ") + cudaGetErrorString(cudaGetLastError());
+             return false;
+diff --git a/engine/src/core/p10_draft.inc b/engine/src/core/p10_draft.inc
+new file mode 100644
+index 0000000..5a03482
+--- /dev/null
++++ b/engine/src/core/p10_draft.inc
+@@ -0,0 +1,82 @@
++// Serial drafter only. This code is inside MtpDrafter::draft; the original
++// coupled sampling, graph bodies, output layout and probability policy remain.
++        using namespace p10;
++        const int64_t cell=p+a;
++        static const bool once = []{
++            std::fprintf(stderr,"P10 guarded draft mode=%d isolate=%d timeout_ms=%d\n",mode(),isolate(),timeout());
++            return true;
++        }();
++        (void)once;
++        // ev_step_[0] belongs to this device and this drafter. This path
++        // excludes force_on_ (pipeline support) and chain_live_.
++        auto& done=ev_step_[0];
++        const bool direct=mode()==2;
++        float pj=0, cum_p=1;
++        for(int j=0;j<max_steps;++j){
++            if(j && !(chain_rule_ ? chain_rule_(j-1,pj) : strata::spec::mtp_continue_draft(pj,min_p,eff_tau,cum_p))) break;
++            progress_at("P10 MTP: submit",j);
++            Scope scope(cell,T,j,Phase::launch);
++            const auto begin=Clock::now();
++            auto fail=[&](const char *op,Result r,const char *why) {
++                err=p10::detail(op,cell,T,a,j,cp,r,why);
++                std::fprintf(stderr,"%s\n",err.c_str());std::fflush(stderr);
++                return false;
++            };
++            auto api_error=[&](const char *op,cudaError_t code){
++                const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-begin).count();
++                return fail(op,{int(code),0,elapsed,false},cudaGetErrorString(code));
++            };
++            if(!done) {
++                auto rc=cudaEventCreateWithFlags(&done,cudaEventDisableTiming);
++                if(rc!=cudaSuccess)return api_error("event-create",rc);
++            }
++            if(!j && upload_event){
++                auto rc=cudaStreamWaitEvent(cs_,static_cast<cudaEvent_t>(upload_event),0);
++                if(rc!=cudaSuccess)return api_error("wait-upload",rc);
++                static const bool logged=[]{
++                    std::fprintf(stderr,"P10 upload dependency active before MTP graph\n");
++                    return true;
++                }();
++                (void)logged;
++            }
++            if(direct){
++                // No graph capture or replay on this diagnostic path.
++                DirectRun run;
++                if(!(j==0 ? capture_round(T,cp,tier,err) : capture_step(j,cp,tier,err))){
++                    const std::string cause=err;
++                    return fail("direct",{0,0,0,false},cause.c_str());
++                }
++                auto rc=cudaPeekAtLastError();
++                if(rc!=cudaSuccess)return api_error("direct-launch",rc);
++            }else{
++                auto graph=j==0 ? (cp?round_exec_c_[tier][T]:round_exec_[tier][T]) : (cp?step_exec_c_[tier][j]:step_exec_[tier][j]);
++                auto rc=cudaGraphLaunch(graph,cs_);
++                if(rc!=cudaSuccess)return api_error("graph-launch",rc);
++            }
++            watch.phase.store(Phase::record,std::memory_order_relaxed);
++            auto rc=cudaEventRecord(done,cs_);
++            if(rc!=cudaSuccess)return api_error("event-record",rc);
++            // One checked WDDM submit hint, then query only the event.
++            rc=cudaStreamQuery(cs_);
++            if(rc!=cudaSuccess && rc!=cudaErrorNotReady)return api_error("submit",rc);
++            prefetch_ple(j==0?tokens[a]:drafts[j-1]);
++            progress_at("P10 MTP: fence",j);
++            watch.phase.store(Phase::query,std::memory_order_relaxed);
++            auto result=poll([&]{return cudaEventQuery(done);},[]{strata_cpu_pause();},
++                             int(cudaErrorNotReady),begin,timeout());
++            if(!result.ok())
++                return fail("event-query",result,result.timed_out?"TIMEOUT":cudaGetErrorString((cudaError_t)result.code));
++            strata_load_fence();
++            const int token=((volatile int32_t*)h_out_)[j];
++            pj=((volatile float*)h_prob_)[j];
++            if(!valid(token,pj,n_vocab_,true))
++                return fail("output",result,"missing or invalid token/probability after completion");
++            drafts[j]=token;
++            if(probs)probs[j]=pj;
++            ++n;
++            if(result.us>=250000)
++                std::fprintf(stderr,"%s\n",p10::detail("slow",cell,T,a,j,cp,result,"completed").c_str());
++        }
++        if(chain_rule_ && n>=max_steps)(void)chain_rule_(n-1,pj);
++        if(n)prefetch_ple(drafts[n-1]);
++        if(g_mp.on){g_mp.collect(n);if(g_mp.n[0]%300==0)g_mp.report();}
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 4e5f362..278548f 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -483,6 +483,19 @@ inline bool route_window_on() {
+            strata::core::kqp_amd_dec();
+ #endif
+ }
++// Mask bits are indexed by the actual verify width (including the input token).
++// P8 never enables GDN q8 fusion for T=1: keep self_commit and commit() in agreement.
++static bool p8_width(int mask, int n) { return n>0 && n<=6 && (mask & (1<<n)); }
++static bool p8_gdn(int n) {
++    static const char *v=std::getenv("STRATA_P8_GDN_MASK");
++    static const int mask=v?std::atoi(v):0;
++    return n>1 && p8_width(mask,n);
++}
++static bool p8_wait(int n) {
++    static const char *v=std::getenv("STRATA_P8_WAIT_MASK");
++    static const int mask=v?std::atoi(v):0;
++    return p8_width(mask,n);
++}
+ inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+ #ifdef STRATA_Q4_OPT
+ // qwen4-opt (alesha-pro/Strata 0d42d69f1a): on the q4_lite shape a STRATA_QFUSE one-token window self-commits like the others (#6583: it did not, and cost sm_86 partial-VRAM decode ~5%)
+@@ -3462,7 +3475,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+                 stamp(l, 2, grp);
+                 bool gdn_q_done = false;
+-                const bool gdn_qfuse = g_qfuse() || ((strata::core::r9700_q4_gdn_fuse_q8() || strata::core::kqp_amd_dec()) && !self_commit && !batch_rec_);
++                const bool gdn_qfuse = g_qfuse() || (p8_gdn(n) && !self_commit && !batch_rec_) || ((strata::core::r9700_q4_gdn_fuse_q8() || strata::core::kqp_amd_dec()) && !self_commit && !batch_rec_);
+                 bool gdn_coop_done = false;
+                 bool gdn_wrote_q8 = false;   // [claude] E765: the output norm wrote the out-projection's q8_1 (declared outside !gdn_coop_done: read after it)
+ #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+@@ -5540,7 +5553,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 note_prio_tail(sh_cs_, -1);
+                 cudaEventRecord(ev_join_, sh_cs_);
+             }
+-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
++            const bool fuse_rows = (fuse_rows_on() || p8_wait(n)) && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
+             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index 8e86728..a373436 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -1691,8 +1691,12 @@ bool up75_on() {
+ // STRATA_GR_DOWN_TG=n forces n where it divides the launch (0 = off). Four-token groups require an explicit =4.
+ int down_tg(int ct) {
+ #if defined(__HIPCC__)
+-    (void) ct;
+-    return 0;
++    // gfx1030-only build. A token group shares a down weight tile. Each
++    // wave retains the original dot-product order, including inject rows.
++    static const int mask=[] { const char *v=std::getenv("STRATA_P8_HC_MASK"); return v ? std::atoi(v) : 0; }();
++    if(ct<2 || ct>6 || !(mask & (1<<ct))) return 0;
++    static const int tg=[] { const char *v=std::getenv("STRATA_P8_HC_TG"); return v ? std::atoi(v) : 1; }();
++    return tg>=1 && tg<=3 && tg<ct && ct%tg==0 ? tg : 0;
+ #else
+     static const int env = [] { const char* v = std::getenv("STRATA_GR_DOWN_TG"); return v ? std::atoi(v) : -1; }();
+     if (ct < 2) return 0;
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index 2f8f7a4..2692812 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -6959,8 +6959,17 @@ bool il_arch_ok() {
+ }
+ }  // namespace
+ 
++// SC117 full head. Keep the smaller MTP vocabulary and dense layers on their usual path.
++// GFX1030 HIP event measurements include the interleave. Keep T1-3 on the original kernel.
++static bool p8_head_il(int type, int t, int rows) {
++    static const bool use = []{ const char *v=std::getenv("STRATA_P8_HEAD"); return v && *v=='1'; }();
++    return use && type==14 && rows==248320 && t>=4 && t<=6 &&
++           g_tune_rows==0 && g_il_pf<0;
++}
+ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
+-    if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
++    if (ncols < 1 || ncols > 8 || !g_multi_exact) return false;
++    if (p8_head_il(ggml_type,ncols,n_out)) return true;
++    if (!il_arch_ok()) return false;
+     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
+     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
+     if (g_tune_rows == 0 && n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+@@ -6996,7 +7005,8 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
+         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+         return;
+     }
+-    const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
++    const int r = p8_head_il(ggml_type,ncols,n_out) ? 2 :
++                  g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+     strata::dispatch::kernel(strata::dispatch::kDense, 10 + r, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the interleaved MMVQ, r rows a warp
+     validate_shape(n_in, ncols, QK);
+     validate_pointer(weights);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 22de249..0837b30 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,5 @@
++#include <strata/platform/cpu_relax.hpp>
++#include "p10_guard.hpp"
+ #include "../prefill/terminal.hpp"
+ #include "strata/artifact/pack_file.hpp"
+ #include "strata/core/dispatch_stats.hpp"
+@@ -934,6 +936,10 @@ bool pin_blobs_on() {
+     return false;
+ #endif
+ }
++// Optional diagnostic after sync_queued, before publishing the new residency table.
++// Compare actual expert bytes, excluding any slot padding.
++
++
+ // #884 (HIP, opt-in STRATA_HIP_ADAPT_KERNEL_COPY=1): an adaptive swap's host-to-device copy as a kernel on the refill stream
+ // instead of a copy-engine (SDMA) memcpy.  2x RX 6900 XT hung after a long prompt only with the MMQ prompt path, adaptive swaps
+ // AND SDMA together (any one off avoids it; the barrier packet that never passes is a ROCm-side problem, #884).  This keeps
+@@ -3060,6 +3066,7 @@ public:
+     }
+     bool idle() const { return done_.load(std::memory_order_acquire); }
+     void wait() const { while (!idle()) std::this_thread::yield(); }
++    void park_until_done() const { done_.wait(false,std::memory_order_acquire); }
+ private:
+     // The second logical processor of the last physical core that has two: an SMT sibling no pool worker or host loop
+     // is pinned to (the pool takes the first of every core but the first, the host the first core), or -1.
+@@ -3107,6 +3114,7 @@ private:
+             }
+             f();
+             done_.store(true, std::memory_order_release);
++            done_.notify_one();
+         }
+     }
+     std::mutex mu_;
+@@ -3116,6 +3124,60 @@ private:
+     std::atomic<bool> done_{true};
+     std::thread th_;   // last: started once the members above exist
+ };
++// P9: only the serial adaptive round is scheduled here. Preserve the old join
++// boundary and event fence; this job never spans two verification windows.
++struct P9Policy {
++    int cap=0, per_extra=0;
++    bool reuse=false;
++    static int read(const char* k) {
++        const char* v=std::getenv(k); if(!v) return 0;
++        return std::min(1024,std::max(0,std::atoi(v)));
++    }
++    P9Policy():cap(read("STRATA_P9_CAP")),per_extra(read("STRATA_P9_EXTRA")),reuse(read("STRATA_P9_WORKER")==1){}
++    size_t limit(size_t original,int accepted) const {
++        if (!cap || accepted<0) return original;  // seed and other modes retain --adapt-swaps
++        return std::min(original,size_t(cap)+size_t(per_extra)*std::min(accepted,16));
++    }
++};
++class P9Task {
++    JobThread* worker;
++    std::thread old;
++    bool posted=false;
++public:
++    explicit P9Task(JobThread *w):worker(w){}
++    P9Task(const P9Task&)=delete;
++    P9Task& operator=(const P9Task&)=delete;
++    template<typename F> void start(F f) {
++        if(worker){worker->post(std::move(f));posted=true;}
++        else old=std::thread([fn=std::move(f)]() mutable {
++            strata::platform::name_this_thread("strata-adapt");
++            strata::aux_cpus::pin_current_thread();
++            fn();
++        });
++    }
++    bool joinable() const {return posted||old.joinable();}
++    void join() {
++        if(posted){worker->park_until_done();posted=false;}
++        else if(old.joinable())old.join();
++    }
++    ~P9Task(){join();}
++};
++struct P9Stats {
++    using Time=Clock::time_point;
++    double rank=0,issue=0,queue=0,join_max=0;
++    long long calls=0,chosen=0,submitted=0,over1=0;
++    static double ms(Time a,Time b){return std::chrono::duration<double,std::milli>(b-a).count();}
++    void tail(double t){join_max=std::max(join_max,t); over1+=(t>=1);}
++    void log(const P9Policy& policy,int64_t windows,double wait,double join) const {
++        if(!windows||!calls)return;
++        const double inv=1.0/windows;
++        std::fprintf(stderr,"P9 timing worker=%d cap=%d extra=%d windows=%lld jobs=%lld ranked=%lld swaps=%lld queue=%.4f rank=%.4f issue=%.4f wait=%.4f join=%.4f maxjoin=%.4f ge1=%lld\n",
++            (int)policy.reuse,policy.cap,policy.per_extra,(long long)windows,calls,chosen,submitted,
++            queue*inv,rank*inv,issue*inv,wait*inv,join*inv,join_max,over1);
++    }
++};
++
++
+ 
+ // ---- --serve's conversation cache.  A chat or an agent sends the whole conversation again with every request, and
+ // reading it again is what made a long session wait minutes for every turn.  What a sequence leaves behind splits in
+@@ -21418,7 +21480,15 @@ int main(int argc, char** argv) {
+                 }
+                 return;
+             }
+-            if (wait) cudaEventSynchronize(adapt_ev);
++            if(p10::mode() && !multi_gpu){
++                // Never publish or recycle the staging slots after a failed copy.
++                p10::Scope guard(-1,0,-1,p10::Phase::adapt_done);
++                const auto r=p10::poll([&]{return cudaEventQuery(adapt_ev);},
++                    []{strata_cpu_pause();},int(cudaErrorNotReady),Clock::now(),wait?p10::timeout():0);
++                if(!wait && r.timed_out)return;
++                if(!r.ok())exit_gpu_fatal(p10::detail("publish",-1,0,0,-1,false,r,
++                    r.timed_out?"TIMEOUT":cudaGetErrorString((cudaError_t)r.code)));
++            } else if (wait) cudaEventSynchronize(adapt_ev);
+             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+             for (auto& st : stages)
+                 if (st->adapt_live) {
+@@ -21587,6 +21657,27 @@ int main(int argc, char** argv) {
+         }
+         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
+         std::function<void()> adapt_fence;
++        // One pinned staging area per serial verifier, only for non-registered
++        // arena spans. Each DMA owns its slice through apply_pending's event.
++        struct P9Stage {
++            void* data = nullptr;
++            size_t stride = 0, count = 0;
++            int64_t copies = 0;
++            ~P9Stage(){if(data){cudaDeviceSynchronize();cudaFreeHost(data);}}
++        } p9stage;
++        if(srcp==&arena_src && !multi_gpu && !o.batch && !o.pipeline_windows && o.adapt_swaps>0 &&
++           !o.adapt_async && !remote_opt && !peer.valid() && !aov &&
++           !adapt_nowait() && adapt_lag()==1 && strata::core::dma_batch_mode()==0 &&
++           P9Policy::read("STRATA_P9_STAGE")>0){
++            p9stage.count=std::min<size_t>(P9Policy::read("STRATA_P9_STAGE"),96);
++            for(int l=0;l<g.n_layers;l++)
++                p9stage.stride=std::max(p9stage.stride,(size_t)strata::kernels::cpu::expert_layout().blob_bytes(l));
++            if(!p9stage.stride || p9stage.stride>(size_t(256)<<20)/p9stage.count ||
++               cudaMallocHost(&p9stage.data,p9stage.stride*p9stage.count)!=cudaSuccess){
++                (void)cudaGetLastError();p9stage.data=nullptr;
++            }
++            std::fprintf(stderr,"P9 pinned stage slots=%zu stride=%zu\n",p9stage.data?p9stage.count:0,p9stage.stride);
++        }
+         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
+         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
+         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
+@@ -21597,7 +21688,11 @@ int main(int argc, char** argv) {
+             return snap;
+         };
+         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
+-        auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
++        const P9Policy p9;
++        std::unique_ptr<JobThread> p9worker=p9.reuse ? std::make_unique<JobThread>() : nullptr;
++        P9Stats p9stats;
++        auto adapt = [&](const std::vector<float>& usage_snap, int p9a=-1) -> bool {
++            const auto p9start=Clock::now();
+             if (!pending.empty()) return true;   // the previous swaps are still in flight
+             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
+             const bool zs_on = adapt_zero_stall;
+@@ -21737,7 +21832,11 @@ int main(int argc, char** argv) {
+                 }
+             }
+             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+-            if ((int) swaps.size() > swap_cap) swaps.resize((size_t) swap_cap);
++            const auto p9cut=Clock::now();
++            size_t p9used=0;
++            if(p9a>=0){p9stats.rank+=P9Stats::ms(p9start,p9cut);p9stats.chosen+=swaps.size();}
++            const auto p9cap=p9.limit(swap_cap,p9a);
++            if(swaps.size()>p9cap)swaps.resize(p9cap);
+             if (zs_on && !swaps.empty() && ev_adapt_fence != nullptr) {
+                 // Fence adapt_stream behind ver.stream() so no active compute kernel can ever race with victim slot overwrites.
+                 (void) cudaEventRecord(ev_adapt_fence, ver.stream());
+@@ -21860,6 +21959,15 @@ int main(int argc, char** argv) {
+                 const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
+                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
+                 nib::guard_raw(s.layer, "the adaptive tier's copy in");
++                if(p9a>=0 && b && p9stage.data && p9used<p9stage.count && !srcp->pinned(s.layer,s.in)){
++                    const auto len=(size_t)strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
++                    if(len<=p9stage.stride){
++                        auto* page=static_cast<uint8_t*>(p9stage.data)+p9stage.stride*(p9used++);
++                        std::memcpy(page,b,len);
++                        b=page;
++                        ++p9stage.copies;
++                    }
++                }
+                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
+                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
+                 const strata::core::OnDevice on(gs ? gs->dev : -1);
+@@ -21924,8 +22032,13 @@ int main(int argc, char** argv) {
+                 if (zs_on) {
+                     for (const auto& pr : pending) promo_cd.mark_promoted(pr.second);
+                 }
+-                cudaEventRecord(adapt_ev, adapt_stream);
++                const auto recorded=cudaEventRecord(adapt_ev,adapt_stream);
++                if(p10::mode() && recorded!=cudaSuccess) {
++                    std::fprintf(stderr,"P10 adapt record HIP=%d\n",int(recorded));
++                    return false;
++                }
+             }
++            if(p9a>=0){p9stats.issue+=P9Stats::ms(p9cut,Clock::now());p9stats.submitted+=swaps.size();}
+             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
+             // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
+             if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
+@@ -22941,6 +23054,8 @@ int main(int argc, char** argv) {
+                     for (;;) {
+                         std::this_thread::sleep_for(std::chrono::seconds(1));
+                         const auto now = std::chrono::steady_clock::now();
++                        char p10msg[256];
++                        if (p10::watch.expired(p10msg,sizeof(p10msg))) exit_gpu_fatal(p10msg);
+                         const uint64_t b = p.beats.load();
+                         if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; io_since = now; io_active_at = now; io_noted = false; io_last = file_tier_activity(); continue; }
+                         {   // sampled every second, also during the first `limit` seconds, so a busy file tier is seen
+@@ -34526,6 +34641,7 @@ int main(int argc, char** argv) {
+                                drive.d.pcie_experts};
+             };
+             const DecSnap ds0 = dec_snap();
++            p9stats={}; p9stage.copies=0;
+             double dt_run = 0, dt_commit = 0, dt_draft = 0;
+             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
+             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
+@@ -37105,13 +37221,18 @@ int main(int argc, char** argv) {
+                     if (active_mtp().top2(a) == outv[(size_t) a]) ++t2_hit[a];
+                 }
+                 const Clock::time_point tw1 = Clock::now();
+-                std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
++                P9Task adapt_thr(p9worker.get());
+                 bool adapt_ok = true;
+                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
+                 if (!drive.d.usage.empty() && !tier_rests() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                     adapt_active_slots = 1;
+                     auto usnap = snapshot_usage();
+-                    adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
++                    const auto posted=Clock::now();
++                adapt_thr.start([&, u=std::move(usnap),accepted=int(a),posted] {
++                    ++p9stats.calls;
++                    p9stats.queue+=P9Stats::ms(posted,Clock::now());
++                    adapt_ok=adapt(u,accepted);
++                });
+                 }
+                 bool commit_ok = false;
+                 if (batch_direct_slot) {
+@@ -37281,6 +37402,28 @@ int main(int argc, char** argv) {
+                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                 }
+ #endif
++                // Single-card, serial adaptive tier. 1 prevents concurrent
++                // host submissions. 2 drains H2D on the CPU, 3 queues a
++                // device dependency before the first draft kernel instead.
++                void *p10event=nullptr;
++                if (p10::mode() && p10::isolate() && use_mtp && !ajob &&
++                    !multi_gpu && !aov && adapt_thr.joinable()) {
++                    p10::Scope scope(p+a,T,-1,p10::Phase::adapt_post);
++                    const auto join_start=Clock::now();
++                    adapt_thr.join();
++                    if(!adapt_ok)exit_gpu_fatal("P10 adapt submission failed");
++                    if(p10::isolate()==3 && !pending.empty())p10event=adapt_ev;
++                    if(p10::isolate()==2 && !pending.empty()){
++                        p10::watch.phase.store(p10::Phase::adapt_done);
++                        const auto done=p10::poll([&]{return cudaEventQuery(adapt_ev);},
++                            []{strata_cpu_pause();},int(cudaErrorNotReady),join_start,p10::timeout());
++                        if(!done.ok())exit_gpu_fatal(p10::detail("adapt-fence",p+a,T,a,-1,false,done,
++                            done.timed_out?"TIMEOUT":cudaGetErrorString((cudaError_t)done.code)));
++                    }
++                    const double waited=P9Stats::ms(join_start,Clock::now());
++                    asw_wait_ms+=waited; dt_adapt_join+=waited; p9stats.tail(waited);
++                }
++                p10::Link bind_upload(p10event);
+                 const GatedDraftLimit draft_limit(active_mtp(), gated_proposal, S_mtp, p + a + 1, o.max_context);
+                 auto draft_mtp_only = [&]() -> bool {
+                     if (!srv_mtp_tree) {
+@@ -37323,6 +37466,7 @@ int main(int argc, char** argv) {
+                 };
+                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
+                                (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
++                if (!drafted && err.rfind("P10 MTP ",0)==0) exit_gpu_fatal(err);
+                 if (!drafted && !req_df2 && strata::core::shared_kv_is_pool_oom_error(err) &&
+                     cudaPeekAtLastError() == cudaSuccess) {
+                     err.clear();
+@@ -37350,6 +37494,7 @@ int main(int argc, char** argv) {
+                     adapt_thr.join();
+                     const double asw_join = std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
+                     dt_adapt_join += asw_join;
++                    p9stats.tail(asw_join);
+                     asw_wait_ms += asw_join;
+                 }
+                 if (!adapt_ok) {
+@@ -37619,6 +37764,8 @@ int main(int argc, char** argv) {
+                 const DecSnap d1 = dec_snap();
+                 const double w = (double) dec_windows, L = (double) g.n_layers;
+                 if (!pl_ran) {
++                    p9stats.log(p9,dec_windows,dt_adapt_wait,dt_adapt_join);
++                    if(p9stage.data)std::fprintf(stderr,"P9 staged copies=%lld\n",(long long)p9stage.copies);
+                     const double dt_other = decode_ms - dt_adapt_wait - dt_run - dt_commit - dt_draft - dt_adapt_join;
+                     std::fprintf(stderr,
+                                  "strata decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "

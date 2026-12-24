@@ -1,80 +1,76 @@
 # Strata RDNA2 Boost
 
-[简体中文](README.zh-CN.md) · [Patch guide](docs/patches.md) · [Measurements](docs/benchmarks.md) · [Changelog](CHANGELOG.md)
+**v0.2.0** · Windows x64 · single RX 6900 XT 16 GiB · HIP gfx1030 · [简体中文](README.zh-CN.md)
 
-**v0.1.0-beta** · Windows x64 · AMD HIP · Radeon RX 6900 XT (`gfx1030`)
+## Credits and upstream
 
-## 2,550 tok/s prefill · 198.7 tok/s decode
+**[Vop3p/dual-6900xt-flash-next-tuning](https://github.com/Vop3p/dual-6900xt-flash-next-tuning)** laid the foundation for the prefill gains here. Vop3p's work covers RDNA2 Prompt Attention (mode 8), Dense INT8 (Split-K / QV3 / UPMIX / ROT / F32O), K-quant INT8 expert kernels and Q4_K down projection, `fused_gr` / GDN / HC tuning, batched MTP prefill and KV construction, and expert-copy event coalescing.
 
-**Qwen4-35B-A3B on one Radeon RX 6900 XT · 16 GiB VRAM · 212K context configured**
+Our [`11-vop3p-0018-v0240.patch`](patches/11-vop3p-0018-v0240.patch) adapts Vop3p's [`patches/strata/0018-v0238-production-2x6900xt.patch`](https://github.com/Vop3p/dual-6900xt-flash-next-tuning/blob/main/patches/strata/0018-v0238-production-2x6900xt.patch) to Strata v0.2.40. © 2026 Vop3p · [Vop3p MIT License](licenses/Vop3p-LICENSE-MIT.txt).
 
-Both rates came from the **same P10 Fence request**. The engine read 59,801 fresh tokens in 23.45 seconds and generated 1,879 tokens in 9.46 seconds. MTP accepted 96.8% of draft tokens on this run.
+**[Niko1221/Strata](https://github.com/Niko1221/Strata) v0.2.40** supplies the engine and HIP tuning tools under the original [MIT license](LICENSE). This independent community patch set has no affiliation with Strata or Vop3p. [Third-party notices](NOTICE.md)
 
-| P10 Fence · zero prefix reuse | Prefill (tok/s) | Decode (tok/s) |
-|---|---:|---:|
-| 59,801 in → 1,879 out · high draft acceptance | **2,550.0** | **198.7** |
-| 68,047 in → 3,782 out · 83.1% acceptance | **2,507.1** | **163.8** |
-| 315 long requests · aggregate | 2,458.9 | 131.0 |
+## Choosing a preset
 
-**39 of 315** long requests cleared both 2,500 prefill and 160 decode tok/s. Short prompts and less predictable outputs change the picture. The separate six-task suite averaged 1,477 prefill and 120.35 decode tok/s on Fence. [See selection criteria, timings and the P9/Join comparison](docs/benchmarks.md).
+On one RX 6900 XT with Abiray Qwen4-35B-A3B GSQ-RCO Q4_K_S, P11 measured **2,325 → 3,138 tok/s** prefill from 4K to 16K inputs and stayed above 3,120 tok/s at 32K and 64K. A separate eight-case ABBA comparison measured the following two-run totals and mean free system memory.
 
-**What fits in 16 GiB?** The GPU caches 4,480 experts while the CPU handles misses. HIP kernels adapt to verification width, and a slim MTP pack shares the main output head. The SC117 IQ4_XS weights stay unchanged. These historical results used a Ryzen 7 9800X3D and 32 GiB of system RAM. The release rebuild still awaits a GPU benchmark.
+| Profile | Prefill tok/s | Decode tok/s | Draft acceptance | Free RAM after load | HTTP per suite |
+|---|---:|---:|---:|---:|---:|
+| P11 | 2,927.03 | 140.65 | 68.62% | 2.39 GiB | 64.31 s |
+| P14 C0+E2b | 2,869.66 | 143.16 | 69.76% | 7.21 GiB | 64.81 s |
 
-> **Known failure** · Two later MTP events remained pending past the deadline on the reference machine. A fatal error can terminate the engine and interrupt a request. Guard checks cannot recover a stalled driver. Keep a working deployment separate.
+- Choose [P11](configs/p11.json) for higher prefill throughput and shorter load time. Use this as the baseline for your own prompts.
+- Choose [P14 C0+E2b](configs/p14-c0-e2b.json) when other applications need RAM. The profile generator defaults to this preset. **+4.81 GiB free RAM**, +1.78% decode, +1.14 percentage points acceptance and −1.96% prefill. Load time rose 3.22 s. Decode slowed about 5% on Chinese and 65K inputs.
 
-## 1. Build from local sources
+Both presets use one Wave 2 build. Measurements used the original P11 executable and Wave 2 candidate. C0 alone regressed on Chinese and long inputs. See [ablations, trade-offs and historical P9/P10 results](docs/benchmarks.md).
 
-The repository contains eight ordered patches, three new engine source files, presets and tests. Supply a clean checkout or source ZIP of [unixyo/Strata at ae1efb1](https://github.com/unixyo/Strata/tree/ae1efb1629aeaaace905b3eb56e86ce36c975434). The build reads local files only. The exact revision and tree digests are in [series.json](patches/series.json).
+## 1. Build offline
 
-- Use 64-bit PowerShell 7, Python 3.11+, Git, CMake (tested with 4.4.2), Ninja, MSVC x64 Build Tools and a Windows SDK with `rc.exe`. The script can find Visual Studio's bundled Ninja.
-- Supply an extracted AMD TheRock SDK with HIP, hipBLAS, rocBLAS, LLVM and the `gfx1030` device libraries. The reference SDK was `10.2.0a20260930` with AMD Clang `24.0.0git`. Prefer short ASCII paths without spaces for the SDK and build directory.
-- Run the following from this repository. Put the upstream ZIP in `local/upstream.zip` and the SDK under `local/rocm`, or substitute your own paths. No model is needed to compile.
+Use PowerShell 7 x64, Python 3.11+, Git, CMake, Ninja, MSVC x64 Build Tools and a Windows SDK with `rc.exe`. Supply an extracted AMD TheRock SDK with HIP, hipBLAS, rocBLAS, LLVM and gfx1030 device libraries. Use short ASCII paths without spaces for the SDK and work directory.
+
+Run from the repository root. Put the clean Strata [v0.2.40](https://github.com/Niko1221/Strata/commit/715c2c3b1d19d4b87b1a930e20a3286d25765d11) source ZIP in `local/upstream.zip` and SDK in `local/rocm`. Alternatively pass the directory containing `engine/` to `-Upstream`. No weights are needed to build.
 
 ```powershell
-$rocm = (Resolve-Path ./local/rocm).Path
 $work = Join-Path $PWD 'out'
+$rocm = (Resolve-Path ./local/rocm).Path
 pwsh -NoProfile -File ./scripts/build.ps1 -Upstream ./local/upstream.zip -Rocm $rocm -WorkDir $work -Jobs 2
 pwsh -NoProfile -File ./scripts/build.ps1 -GuardOnly -Rocm $rocm -WorkDir $work
 python -B -m unittest discover -s tests -v
 python -B scripts/check_release.py
 ```
 
-The build verifies the input, applies patches in a new directory, checks the entire resulting engine tree, builds `gfx1030/strata.exe` under `$work` and runs `--help`. The CPU guard test intentionally logs errors. Look for both `PASS mode=1` and `PASS mode=2`. For non-ASCII checkout paths set `$work` to an external ASCII directory and update the engine path in your private asset file. See [build options and troubleshooting](docs/patches.md).
+The build verifies and patches `engine/`, restores the HIP tools, compiles `out/gfx1030/strata.exe` and checks CLI startup. For source verification alone run `python -B scripts/prepare.py --upstream local/upstream.zip --destination out/source`. Run `-GuardOnly` after preparation. Injected errors are expected before `PASS mode=1` and `PASS mode=2`. [Patch details and checksums](docs/patches.md)
 
-## 2. Prepare a private profile
+## 2. Configure Control 0.1.92
 
-**Optional for building.** The reference setup uses Strata Control 0.1.76 for Windows with its bundled Python and a compatible CPU vision executable. Supply your own SC117 abliterated IQ4_XS 40-layer trunk, compatible native pack with tokenizer, PLE GGUF, 40×256 expert profile, MTP pack, and BF16 vision projector. Matching model assets must already be available. These tools do not convert a generic GGUF into a Strata pack.
-
-For the supported full native draft pack, the optional command below removes the two duplicate tables, keeps the expert files and copies the 106,299-entry multilingual draft vocabulary. Skip it if a compatible slim pack already exists. The script rejects unfamiliar index files and requires a new output directory.
+Supply Windows Strata Control and its bundled Python, a matching native pack with tokenizer, 40-layer Q4_K_S trunk, PLE GGUF, 40×256 expert profile, slim MTP pack with `multilingual.bin`, CPU vision executable and BF16 projector. The optional [slim pack tool](scripts/slim_mtp.py) accepts only its pinned native layout. No generic GGUF conversion is provided.
 
 ```powershell
-python -B scripts/slim_mtp.py --source local/assets/mtp-full --vocab local/control/data/draft_vocab.bin --output local/assets/mtp-slim
 New-Item -ItemType Directory -Force ./local | Out-Null
 if (!(Test-Path ./local/assets.json)) { Copy-Item ./configs/assets.example.json ./local/assets.json }
 ```
 
-Edit your private copy of [the example](configs/assets.example.json) in `local/assets.json`. Paths are relative to that JSON file, or absolute. Use forward slashes in JSON. Then verify a launch plan without loading weights or binding a port.
+Edit the private copy of [assets.example.json](configs/assets.example.json). Paths resolve relative to the JSON file. Update `engine` if you changed `$work`. Use a new output filename for each profile. These files contain private paths. The following commands validate launch plans without binding a port or loading weights.
 
 ```powershell
-python -B scripts/make_profile.py --assets local/assets.json --mode fence --output local/fence.json --plan
+python -B scripts/make_profile.py --assets local/assets.json --preset p11 --output local/p11.json --plan
+python -B scripts/make_profile.py --assets local/assets.json --preset p14-c0-e2b --output local/p14.json --plan
 ```
 
-The [P10 preset](configs/p10.json) sets 217,088 tokens (212K), 4,480 resident expert slots, K8V4, 6,144 prefill tokens per chunk, four draft steps and CPU vision. Its 13 GiB pinned arena and zero memory reserves are aggressive. Check available RAM and VRAM first. For the experimental policy, use `--mode join --output local/join.json`. Generated profiles contain private paths and the tool refuses to overwrite them.
+Both profiles use 217,088 context, 16,384 prefill and GPU-resident INT8 KV tokens, four draft steps and a 0.5 threshold. The 5,791 expert budget yielded 6,144 slots on this model. P14 adds `--resident-experts` and five [environment settings](docs/patches.md).
 
-## 3. Optional local run
+## 3. Run one local instance
 
-With the example Control layout, start a foreground server on loopback only. Stop it with Ctrl+C. Use the same port in the profile and the command.
+Use `p11.json` instead of `p14.json` to switch presets. Keep the profile and serve ports equal. The model names are `qwen4-rdna2-boost-p11` and `qwen4-rdna2-boost-p14-c0-e2b`.
 
 ```powershell
 $control = (Resolve-Path ./local/control).Path
-$profileFile = (Resolve-Path ./local/fence.json).Path
+$profileFile = (Resolve-Path ./local/p14.json).Path
 & "$control/python/python.exe" -B "$control/strata.py" serve --config $profileFile --host 127.0.0.1 --port 18087 --parallel 1
 ```
 
-This beta targets one card and one serial stream. Multi-GPU execution, other GPUs and the full 212K context have no release qualification. For rollback, stop the test instance and return to your original binary and profile.
+Stop with Ctrl+C before switching. Keep the previous binary and profile for rollback.
 
-## Sharing changes
+## Limits
 
-Keep builds, weights, runtime profiles, logs and prompts outside version control. Share sanitized measurements and the smallest relevant diff. Run the release checks and inspect `git diff --cached` before publishing. The scanner cannot identify every private string.
-
-[MIT license](LICENSE) · [Upstream attribution and third-party assets](NOTICE.md)
+The presets set RAM and VRAM reserves to zero. The comparison saw zero SSD expert fallbacks and zero GPU resets, but every arm reported zero post-graph budget headroom in one round. Monitor memory pressure. Windows HIP can warn about large prefill chunks. Native MTP is active with the old P10 guard disabled. Historical draft stalls could terminate requests. Two rounds cannot establish output quality, long-term stability, full-context throughput or compatibility with other GPUs. Keep private profiles, logs, prompts and binaries outside source control.

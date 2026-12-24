@@ -14,6 +14,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $work = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir)
+$source = Join-Path $work 'source\engine'
+if ($GuardOnly -and (!(Test-Path -LiteralPath "$source\include\p10_guard.hpp" -PathType Leaf) -or
+    !(Test-Path -LiteralPath "$source\src\core\p10_draft.inc" -PathType Leaf))) {
+    throw 'Run scripts/prepare.py --upstream <input> --destination <WorkDir>/source or build with -Upstream before -GuardOnly.'
+}
 if ($work -match '[^\x20-\x7e]') { throw 'Select an ASCII-only -WorkDir for the Windows HIP compiler.' }
 if (!$Rocm) { $Rocm = $env:HIP_PATH }
 if (!$Rocm) { throw 'Supply -Rocm or set ROCM_PATH to the extracted TheRock SDK.' }
@@ -40,7 +45,6 @@ if (!$version) {
 }
 $rc = "$sdk\bin\$version\x64\rc.exe"
 if (!(Test-Path -LiteralPath $rc)) { throw 'Install Windows SDK including rc.exe.' }
-$source = Join-Path $work 'source\engine'
 if (!$GuardOnly) {
     $ninja = Join-Path $VisualStudio 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
     if (!(Test-Path -LiteralPath $ninja)) { $ninja = (Get-Command ninja.exe).Source }
@@ -67,7 +71,7 @@ $env:ROCM_PATH = $Rocm
 
 if ($GuardOnly) {
     $test = Join-Path $build 'test_guard.exe'
-    & $clang -std=c++20 -DNOMINMAX -O2 "-I$root\src\engine\include" "-I$root\src\engine\src\core" "$root\tests\test_guard.cpp" -o $test
+    & $clang -std=c++20 -DNOMINMAX -O2 "-I$source\include" "-I$source\src\core" "$root\tests\test_guard.cpp" -o $test
     if ($LASTEXITCODE) { throw 'P10 guard compilation failed' }
     foreach ($mode in 1, 2) {
         & $test $mode
@@ -81,7 +85,7 @@ $options = @(
     '-G', 'Ninja', '-S', $source, '-B', $build,
     "-DCMAKE_MAKE_PROGRAM=$ninja", '-DCMAKE_BUILD_TYPE=Release',
     '-DSTRATA_ENABLE_HIP=ON', '-DSTRATA_ENABLE_CUDA=OFF', '-DSTRATA_ENABLE_SYCL=OFF',
-    '-DSTRATA_BUILD_TESTS=ON', '-DSTRATA_BUILD_SPLIT=OFF',
+    '-DSTRATA_BUILD_TESTS=ON', '-DSTRATA_I8_FOLD=ON', '-DSTRATA_BUILD_SPLIT=OFF',
     '-DSTRATA_NATIVE_EXPERTS=ON', '-DSTRATA_PORTABLE=ON', '-DSTRATA_GEOMETRY=q4_lite',
     '-DCMAKE_HIP_ARCHITECTURES=gfx1030',
     "-DCMAKE_C_COMPILER=$prefix/lib/llvm/bin/clang.exe",

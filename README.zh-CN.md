@@ -1,80 +1,76 @@
 # Strata RDNA2 Boost
 
-[English](README.md) · [补丁说明](docs/patches.md) · [性能数据](docs/benchmarks.md) · [版本记录](CHANGELOG.md)
+**v0.2.0** · Windows x64 · 单卡 RX 6900 XT 16 GiB · HIP gfx1030 · [English](README.md)
 
-**v0.1.0-beta** · Windows x64 · AMD HIP · Radeon RX 6900 XT（`gfx1030`）
+## 致谢与上游来源
 
-## 预填充 2,550 tok/s · 解码 198.7 tok/s
+**[Vop3p/dual-6900xt-flash-next-tuning](https://github.com/Vop3p/dual-6900xt-flash-next-tuning)** 的工作是本仓预填充大幅提速的核心基础。感谢 Vop3p 贡献 RDNA2 Prompt Attention（模式 8）、Dense INT8（Split-K / QV3 / UPMIX / ROT / F32O）、K-quant INT8 专家内核与 Q4_K down 下投影、`fused_gr` / GDN / HC 调优、MTP 批量预填与 KV 构建，以及专家拷贝事件合并。
 
-**单张 RX 6900 XT · 16 GiB 显存 · Qwen4-35B-A3B · 配置 212K 上下文**
+本仓 [`11-vop3p-0018-v0240.patch`](patches/11-vop3p-0018-v0240.patch) 将 Vop3p 的 [`patches/strata/0018-v0238-production-2x6900xt.patch`](https://github.com/Vop3p/dual-6900xt-flash-next-tuning/blob/main/patches/strata/0018-v0238-production-2x6900xt.patch) 移植并适配到 Strata v0.2.40。© 2026 Vop3p · [Vop3p MIT License](licenses/Vop3p-LICENSE-MIT.txt)。
 
-这两项速度来自**同一条 P10 Fence 请求**。引擎用 23.45 秒读完 59,801 个全新输入 token，再用 9.46 秒生成 1,879 个 token。这次 MTP 草稿接受率达到 96.8%。
+**[Niko1221/Strata](https://github.com/Niko1221/Strata) v0.2.40** 提供引擎和 HIP 调优工具，沿用原 [MIT 许可证](LICENSE)。本仓为独立社区补丁集，与上游及 Vop3p 无隶属关系。详见[第三方声明](NOTICE.md)。
 
-| P10 Fence · 零前缀复用 | 预填充 (tok/s) | 解码 (tok/s) |
-|---|---:|---:|
-| 输入 59,801 → 输出 1,879 · 高接受率样本 | **2,550.0** | **198.7** |
-| 输入 68,047 → 输出 3,782 · 接受率 83.1% | **2,507.1** | **163.8** |
-| 315 条长请求汇总 | 2,458.9 | 131.0 |
+## 两档如何选
 
-315 条长请求中，有 **39 条**同时达到预填充 2,500 和解码 160 tok/s。短提示词和较难预测的输出会影响吞吐。另一组六任务混测中，Fence 的预填充为 1,477 tok/s，解码为 120.35 tok/s。[查看筛选条件、原始计时与 P9、Join 对比](docs/benchmarks.md)。
+单卡 RX 6900 XT 搭配 Abiray Qwen4-35B-A3B GSQ-RCO Q4_K_S，P11 在 4K 和 16K 输入下的预填速度为 **2,325 → 3,138 tok/s**，32K 和 64K 均超过 3,120 tok/s。下表来自另一组八场景 ABBA 正反序测试，吞吐按两轮合计计算，可用内存取两轮均值。
 
-**16 GiB 显存如何跑 35B？** GPU 缓存 4,480 个专家，CPU 计算未命中的专家。HIP 按验证窗口宽度选择内核，精简的 MTP 草稿包与主干共享输出头。SC117 IQ4_XS 权重保持原样。以上历史实测使用 Ryzen 7 9800X3D 和 32 GiB 系统内存，发布版重新编译后尚未复测 GPU 吞吐。
+| 预设 | 预填 tok/s | 解码 tok/s | 草稿接受率 | 加载后可用内存 | 每套 HTTP 耗时 |
+|---|---:|---:|---:|---:|---:|
+| P11 | 2,927.03 | 140.65 | 68.62% | 2.39 GiB | 64.31 s |
+| P14 C0+E2b | 2,869.66 | 143.16 | 69.76% | 7.21 GiB | 64.81 s |
 
-> **已知故障**　参考机器后续曾两次出现 MTP 事件超时。引擎可能退出并中断正在处理的请求。保护逻辑无法恢复已经卡死的驱动。请保留原有可用部署，单独测试本版本。
+- [P11](configs/p11.json) 适合优先考虑预填速度和加载时间的用户，也适合作为本机对照。
+- [P14 C0+E2b](configs/p14-c0-e2b.json) 适合需要给其他应用留内存的用户，是配置生成器的默认档。加载后**多出 4.81 GiB 可用内存**，解码 +1.78%，接受率 +1.14 个百分点，预填 −1.96%。加载增加 3.22 秒，中文与 65K 解码均慢约 5%。
 
-## 1. 从本地源码构建
+两个预设共用本版 Wave 2 构建。历史对照使用原 P11 程序与 Wave 2 候选程序。C0 单开在中文与长文上有退化，不推荐单用。详见[消融、分项代价与 P9/P10 历史实测](docs/benchmarks.md)。
 
-仓库包含 8 组有序补丁、3 个新增引擎源码文件、配置模板和测试。请准备 [unixyo/Strata 指定提交 ae1efb1](https://github.com/unixyo/Strata/tree/ae1efb1629aeaaace905b3eb56e86ce36c975434) 的干净源码目录或 ZIP。构建过程只读本地输入。完整提交号、文件和目录摘要见 [series.json](patches/series.json)。
+## 1. 离线构建
 
-- 需要 64 位 PowerShell 7、Python 3.11 及以上、Git、CMake（本次使用 4.4.2）、Ninja、MSVC x64 编译工具及带 `rc.exe` 的 Windows SDK。脚本会查找 Visual Studio 自带的 Ninja。
-- 自备解压好的 AMD TheRock SDK，包含 HIP、hipBLAS、rocBLAS、LLVM 及支持 `gfx1030` 的设备库。参考版本为 `10.2.0a20260930`，使用 AMD Clang `24.0.0git`。SDK 和构建目录建议使用不含空格的短 ASCII 路径。
-- 下方命令都从仓库根目录执行。示例将上游 ZIP 放在 `local/upstream.zip`、SDK 放在 `local/rocm`，也可替换成已有路径。编译无需模型。
+准备 64 位 PowerShell 7、Python 3.11+、Git、CMake、Ninja、MSVC x64 生成工具和带 `rc.exe` 的 Windows SDK。另需解压好的 AMD TheRock SDK，包含 HIP、hipBLAS、rocBLAS、LLVM 和 gfx1030 设备库。SDK 和构建目录建议使用较短、无空格的纯 ASCII 路径。
+
+在仓库根目录执行。将 Strata [v0.2.40](https://github.com/Niko1221/Strata/commit/715c2c3b1d19d4b87b1a930e20a3286d25765d11) 干净源码 ZIP 放在 `local/upstream.zip`，SDK 放在 `local/rocm`。也可把 `-Upstream` 指向包含 `engine/` 的源码根目录。构建无需模型权重。
 
 ```powershell
-$rocm = (Resolve-Path ./local/rocm).Path
 $work = Join-Path $PWD 'out'
+$rocm = (Resolve-Path ./local/rocm).Path
 pwsh -NoProfile -File ./scripts/build.ps1 -Upstream ./local/upstream.zip -Rocm $rocm -WorkDir $work -Jobs 2
 pwsh -NoProfile -File ./scripts/build.ps1 -GuardOnly -Rocm $rocm -WorkDir $work
 python -B -m unittest discover -s tests -v
 python -B scripts/check_release.py
 ```
 
-脚本检查输入，在新目录依次打补丁，校验完整引擎源码树，构建 `$work` 下的 `gfx1030/strata.exe`，最后执行 `--help`。CPU 保护测试会主动注入故障，看到 `PASS mode=1` 和 `PASS mode=2` 才算通过。若仓库路径含中文，请把 `$work` 改为外部纯 ASCII 目录，并在私有配置里修改引擎路径。详见[构建选项和排错说明](docs/patches.md)。
+脚本校验输入，应用补丁，恢复 HIP 工具，编译 `out/gfx1030/strata.exe` 并检查命令行启动。若只复现源码，运行 `python -B scripts/prepare.py --upstream local/upstream.zip --destination out/source`。准备源码后再用同一工作目录运行 `-GuardOnly`。故障注入会打印预期错误，请确认出现 `PASS mode=1` 和 `PASS mode=2`。详见[补丁机制与校验方法](docs/patches.md)。
 
-## 2. 生成私有配置
+## 2. 配置 Control 0.1.92
 
-**只编译可以跳过本节。** 参考环境使用 Windows 版 Strata Control 0.1.76、自带的 Python 和兼容的 CPU 视觉程序。还需要 SC117 abliterated IQ4_XS 40 层主干、带 tokenizer 的配套原生 pack、PLE GGUF、40×256 专家分布文件、MTP 包和 BF16 视觉投影文件。请先准备好兼容的模型资产。脚本没有通用 GGUF 转 Strata pack 功能。
-
-已有兼容的精简 MTP 包可以跳过第一条命令。对于支持的完整原生草稿包，脚本会去掉两张重复的表，保留专家文件，复制含 106,299 项的多语草稿词表。索引不匹配或输出目录已存在时会停止。
+自行准备 Windows 版 Strata Control 及其内置 Python、配套原生 pack 与 tokenizer、40 层 Q4_K_S 主干、PLE GGUF、40×256 专家排序文件、含 `multilingual.bin` 的精简 MTP 包、CPU 视觉程序和 BF16 投影权重。可选的[草稿精简工具](scripts/slim_mtp.py)只支持指定原生布局，无法直接转换通用 GGUF。
 
 ```powershell
-python -B scripts/slim_mtp.py --source local/assets/mtp-full --vocab local/control/data/draft_vocab.bin --output local/assets/mtp-slim
 New-Item -ItemType Directory -Force ./local | Out-Null
 if (!(Test-Path ./local/assets.json)) { Copy-Item ./configs/assets.example.json ./local/assets.json }
 ```
 
-对照[资产模板](configs/assets.example.json)编辑 `local/assets.json`。相对路径以该 JSON 所在目录为基准，也可用绝对路径。JSON 路径建议用正斜杠。下面的命令只生成配置并验证启动计划，不加载权重、不监听端口。
+编辑私有的 `local/assets.json`，参照[示例](configs/assets.example.json)填写相对该文件的路径。若更改 `$work`，同步修改 `engine`。每次生成请使用新文件名，配置含本机路径。以下命令只校验启动计划，不绑定端口或加载模型。
 
 ```powershell
-python -B scripts/make_profile.py --assets local/assets.json --mode fence --output local/fence.json --plan
+python -B scripts/make_profile.py --assets local/assets.json --preset p11 --output local/p11.json --plan
+python -B scripts/make_profile.py --assets local/assets.json --preset p14-c0-e2b --output local/p14.json --plan
 ```
 
-[P10 配置](configs/p10.json)使用 217,088 token（212K）上下文、4,480 个专家槽、K8V4、6,144 token 预填充分块、4 步草稿和 CPU 视觉。预设会尝试锁页 13 GiB，内存和显存预留参数均为 0，请先确认机器余量。若要试验 Join，将参数换为 `--mode join --output local/join.json`。生成的配置含私人路径，脚本拒绝覆盖已有文件。
+两档均设置 217,088 上下文、16,384 预填块、16,384 显存常驻 INT8 KV、四步草稿和 0.5 概率阈值。专家预算 5,791 在该模型上实测对应 6,144 槽。P14 另加 `--resident-experts` 及[五项环境变量](docs/patches.md)。
 
-## 3. 可选的本地运行
+## 3. 启动本机单实例
 
-沿用示例的 Control 目录时，以下命令在前台启动服务，仅绑定本机回环地址。端口需与生成配置时一致。按 Ctrl+C 停止。
+若使用 P11，将下方 `p14.json` 换成 `p11.json`。配置和命令行端口须一致。两档模型名分别为 `qwen4-rdna2-boost-p11` 和 `qwen4-rdna2-boost-p14-c0-e2b`。
 
 ```powershell
 $control = (Resolve-Path ./local/control).Path
-$profileFile = (Resolve-Path ./local/fence.json).Path
+$profileFile = (Resolve-Path ./local/p14.json).Path
 & "$control/python/python.exe" -B "$control/strata.py" serve --config $profileFile --host 127.0.0.1 --port 18087 --parallel 1
 ```
 
-当前 beta 面向单卡、单路串行请求。多 GPU、其他型号和完整 212K 长度尚未完成发布验证。回滚时停止测试实例，继续使用原来的程序和配置。
+切换前用 Ctrl+C 停止进程。保留旧程序和配置以便回退。
 
-## 分享改动
+## 风险与限制
 
-构建目录、模型、运行配置、日志和提示词都应留在本地。分享时只提供脱敏数据和必要差异。发布前运行检查脚本并人工检查 `git diff --cached`，自动扫描无法识别所有隐私内容。
-
-[MIT 许可证](LICENSE) · [上游署名和第三方资产](NOTICE.md)
+两档的内存和显存预留均为零。对照中 SSD 专家回退与 GPU 重置均为零，但三组在 B 轮建图后的显存预算余量均曾为 0 MiB。请监控内存压力。Windows HIP 可能对大预填块发出警告。两档启用原生 MTP，关闭旧 P10 守护。历史草稿事件曾超时并导致请求中断。两轮测试无法证明输出质量、长期稳定性、满上下文速度或其他显卡兼容性。请勿提交私有配置、日志、提示词或程序。

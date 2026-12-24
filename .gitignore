@@ -40,11 +40,14 @@
 *.crt
 *.json
 !configs/assets.example.json
-!configs/p10.json
+!configs/p11.json
+!configs/p14-c0-e2b.json
 !patches/series.json
 *.txt
+!licenses/Vop3p-LICENSE-MIT.txt
 *.jsonl
 *.csv
 !benchmarks/windows-gfx1030.csv
+!benchmarks/windows-gfx1030-p14-c0e2b.csv
 .DS_Store
 Thumbs.db
